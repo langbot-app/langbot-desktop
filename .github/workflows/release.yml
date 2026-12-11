@@ -1,0 +1,132 @@
+name: Build Desktop release
+
+# Builds LangBot Desktop from langbot-app/LangBot at the commit pinned in
+# source.json and uploads the installers to this repository's release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to (re)build
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.source.outputs.ref }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Resolve source and validate version
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must look like v1.2.3 or v1.2.3-beta.1" >&2; exit 1
+          fi
+          ref=$(jq -er .langbot_ref source.json)
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "source.json langbot_ref must be a full commit SHA" >&2; exit 1; }
+          version=$(curl -fsSL "https://raw.githubusercontent.com/langbot-app/LangBot/$ref/desktop/src-tauri/tauri.conf.json" | jq -er .version)
+          if [ "v$version" != "$TAG" ]; then
+            echo "Tag $TAG does not match desktop version $version at LangBot@$ref" >&2; exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            pattern: '*.dmg'
+            asset: macos-arm64.dmg
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            pattern: '*.dmg'
+            asset: macos-x64.dmg
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            pattern: '*-setup.exe'
+            asset: windows-x64-setup.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: src/desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: langbot-app/LangBot
+          ref: ${{ needs.prepare.outputs.ref }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Fetch lbctl sidecar
+        run: node scripts/fetch-lbctl.mjs --target ${{ matrix.target }}
+      - name: Build
+        run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --ci
+      - name: Rename installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          files=$(find src-tauri/target/${{ matrix.target }}/release/bundle -maxdepth 2 -type f -name '${{ matrix.pattern }}')
+          [ "$(echo "$files" | grep -c .)" = 1 ] || { echo "expected exactly one installer, got: $files" >&2; exit 1; }
+          cp "$files" "out/LangBot-Desktop-${{ needs.prepare.outputs.version }}-${{ matrix.asset }}"
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: src/desktop/out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          [ "$(ls | wc -l)" = 3 ] || { ls -la; echo "expected 3 installers" >&2; exit 1; }
+          sha256sum LangBot-Desktop-* > checksums.txt
+          cat checksums.txt
+          gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
