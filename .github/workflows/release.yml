@@ -2,6 +2,12 @@ name: Build Desktop release
 
 # Builds LangBot Desktop from langbot-app/LangBot at the commit pinned in
 # source.json and uploads the installers to this repository's release.
+#
+# When that commit has the in-app updater (plugins.updater in tauri.conf.json),
+# it also builds the signed update packages and publishes updater.json, the
+# manifest installed apps poll. Signing needs the TAURI_SIGNING_PRIVATE_KEY and
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets; the matching public key is in
+# LangBot's desktop/src-tauri/tauri.conf.json.
 on:
   release:
     types: [published]
@@ -60,16 +66,20 @@ jobs:
             bundles: app,dmg
             pattern: '*.dmg'
             asset: macos-arm64.dmg
+            update: macos-arm64.app.tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             bundles: app,dmg
             pattern: '*.dmg'
             asset: macos-x64.dmg
+            update: macos-x64.app.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
             pattern: '*-setup.exe'
             asset: windows-x64-setup.exe
+            # Windows updates with the installer itself; only its signature is extra.
+            update: ''
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -95,15 +105,41 @@ jobs:
       - name: Fetch lbctl sidecar
         run: node scripts/fetch-lbctl.mjs --target ${{ matrix.target }}
       - name: Build
-        run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --ci
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          config=()
+          # Sources with the in-app updater also get signed update packages.
+          # The flag is off in tauri.conf.json so other builds need no key.
+          if [ -n "$(jq -r '.plugins.updater.pubkey // empty' src-tauri/tauri.conf.json)" ]; then
+            [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "The TAURI_SIGNING_PRIVATE_KEY secret is not set" >&2; exit 1; }
+            echo '{"bundle":{"createUpdaterArtifacts":true}}' > updater.conf.json
+            config=(--config updater.conf.json)
+          fi
+          npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --ci ${config[@]+"${config[@]}"}
       - name: Rename installer
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p out
-          files=$(find src-tauri/target/${{ matrix.target }}/release/bundle -maxdepth 2 -type f -name '${{ matrix.pattern }}')
+          bundle=src-tauri/target/${{ matrix.target }}/release/bundle
+          prefix="out/LangBot-Desktop-${{ needs.prepare.outputs.version }}"
+          files=$(find "$bundle" -maxdepth 2 -type f -name '${{ matrix.pattern }}')
           [ "$(echo "$files" | grep -c .)" = 1 ] || { echo "expected exactly one installer, got: $files" >&2; exit 1; }
-          cp "$files" "out/LangBot-Desktop-${{ needs.prepare.outputs.version }}-${{ matrix.asset }}"
+          cp "$files" "$prefix-${{ matrix.asset }}"
+          if [ -f updater.conf.json ]; then
+            if [ -n "${{ matrix.update }}" ]; then
+              package=$(find "$bundle" -maxdepth 2 -type f -name '*.app.tar.gz')
+              [ "$(echo "$package" | grep -c .)" = 1 ] || { echo "expected exactly one update package, got: $package" >&2; exit 1; }
+              cp "$package" "$prefix-${{ matrix.update }}"
+              cp "$package.sig" "$prefix-${{ matrix.update }}.sig"
+            else
+              cp "$files.sig" "$prefix-${{ matrix.asset }}.sig"
+            fi
+          fi
           ls -la out
       - uses: actions/upload-artifact@v4
         with:
@@ -119,14 +155,47 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums and upload
+      - name: Checksums, update manifest and upload
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          [ "$(ls | wc -l)" = 3 ] || { ls -la; echo "expected 3 installers" >&2; exit 1; }
-          sha256sum LangBot-Desktop-* > checksums.txt
+          ls -la
+          [ "$(ls LangBot-Desktop-*.dmg LangBot-Desktop-*-setup.exe | wc -l)" = 3 ] || { echo "expected 3 installers" >&2; exit 1; }
+          files=(LangBot-Desktop-*.dmg LangBot-Desktop-*-setup.exe)
+          signatures=$(ls ./*.sig 2>/dev/null | wc -l)
+          if [ "$signatures" != 0 ]; then
+            # updater.json: what installed apps poll. Each entry carries the
+            # package URL and the content of its .sig file.
+            [ "$signatures" = 3 ] || { echo "expected 3 update signatures, got $signatures" >&2; exit 1; }
+            base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+            arm="LangBot-Desktop-$VERSION-macos-arm64.app.tar.gz"
+            intel="LangBot-Desktop-$VERSION-macos-x64.app.tar.gz"
+            windows="LangBot-Desktop-$VERSION-windows-x64-setup.exe"
+            for name in "$arm" "$intel" "$windows"; do
+              [ -s "$name" ] && [ -s "$name.sig" ] || { echo "missing $name or its signature" >&2; exit 1; }
+            done
+            entry() { jq -n --arg url "$base/$1" --rawfile signature "$1.sig" '{signature: ($signature | gsub("\\s+$"; "")), url: $url}'; }
+            jq -n \
+              --arg version "$VERSION" \
+              --arg notes "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
+              --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --argjson arm "$(entry "$arm")" --argjson intel "$(entry "$intel")" --argjson windows "$(entry "$windows")" \
+              '{version: $version, notes: $notes, pub_date: $pub_date,
+                platforms: {"darwin-aarch64": $arm, "darwin-x86_64": $intel, "windows-x86_64": $windows}}' > updater.json
+            cat updater.json
+            rm ./*.sig
+            files+=("$arm" "$intel" updater.json)
+          fi
+          sha256sum "${files[@]}" > checksums.txt
           cat checksums.txt
-          gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+          # updater.json goes last: once it is up, every package it names is too.
+          for name in "${files[@]}" checksums.txt; do
+            [ "$name" = updater.json ] || gh release upload "$TAG" "$name" --clobber --repo "$GITHUB_REPOSITORY"
+          done
+          if [ -f updater.json ]; then
+            gh release upload "$TAG" updater.json --clobber --repo "$GITHUB_REPOSITORY"
+          fi

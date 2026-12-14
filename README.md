@@ -17,6 +17,13 @@ The beta is not code-signed yet. See the download page for how to open it the fi
    - `LangBot-Desktop-<version>-macos-x64.dmg`
    - `LangBot-Desktop-<version>-windows-x64-setup.exe`
    - `checksums.txt`
-4. The `langbot-landing-page` mirror job (hourly) publishes the files to `https://download.langbot.app/desktop/` and updates `desktop/latest.json`.
+   - for in-app updates (sources with the updater, v0.1.0-beta.3 and later): `LangBot-Desktop-<version>-macos-arm64.app.tar.gz`, `LangBot-Desktop-<version>-macos-x64.app.tar.gz` and `updater.json`, the manifest with each package's URL and signature (Windows updates with the installer above)
+4. The `langbot-landing-page` mirror job (hourly) publishes the files to `https://download.langbot.app/desktop/` and updates `desktop/latest.json` and `desktop/updater.json`. Installed apps learn about the release from `desktop/updater.json`, so in-app updates start once the mirror job has run.
+
+### Update signing key
+
+Update packages are signed with a Tauri updater key (minisign, not OS code signing). The workflow reads it from two repository secrets: `TAURI_SIGNING_PRIVATE_KEY` (the private key file's content) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. The public key is `plugins.updater.pubkey` in LangBot's `desktop/src-tauri/tauri.conf.json`, compiled into every app.
+
+Keep a backup of the private key and password. If they are lost, or the key is replaced, apps already installed reject every later update and users have to reinstall by hand.
 
 To rebuild an existing release, run the workflow manually with its tag.
